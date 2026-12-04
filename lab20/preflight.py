@@ -168,8 +168,41 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    path = Path(out_dir) / "results.jsonl"
+    if not path.is_file():
+        return [f"{path} not found"]
+    recs = read_jsonl(path)
+    problems = []
+
+    # 1. the pilot covered exactly the expected number of tasks
+    task_ids = {r.get("task_id") for r in recs}
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}")
+
+    fresh = fresh_db_hash()
+    for r in recs:
+        where = f"task {r.get('task_id')} trial {r.get('trial')} attempt {r.get('attempt')}"
+        # 2. log schema: every required field, with the right type (bool is an int subclass -> reject it)
+        bad = [k for k, typ in PILOT_REQUIRED.items()
+               if k not in r or not isinstance(r[k], typ) or isinstance(r[k], bool)]
+        if bad:
+            problems.append(f"{where}: missing or mistyped fields {bad}")
+            continue
+        if r["status"] not in {"pass", "fail", "error"}:
+            problems.append(f"{where}: invalid status {r['status']!r}")
+        for field, keys in (("agent_tokens", ("input", "cached_input", "output")), ("sim_tokens", ("input", "output"))):
+            wrong = [k for k in keys if not isinstance(r[field].get(k), int) or isinstance(r[field].get(k), bool)]
+            if wrong:
+                problems.append(f"{where}: {field} needs int keys {wrong}")
+        # 3. DB reset: the attempt must start from the pristine DB
+        if r["initial_db_hash"] != fresh:
+            problems.append(f"{where}: dirty initial DB (initial_db_hash {r['initial_db_hash'][:12]}... "
+                            f"!= fresh {fresh[:12]}...)")
+        # 4. no environment problem
+        if r["status"] == "error" or r.get("termination_reason") == "infra_error":
+            problems.append(f"{where}: environment problem (status={r['status']}, "
+                            f"termination_reason={r.get('termination_reason')})")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +217,24 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    # Sort by real time (parse ISO-8601, so different offsets compare correctly), then scan for failure streaks.
+    events = sorted(health_events, key=lambda e: datetime.fromisoformat(e["ts"]))
+    longest, start, last = 0.0, None, None
+    for e in events:
+        ts = datetime.fromisoformat(e["ts"])
+        if e["ok"]:
+            start = last = None          # one ok event breaks the streak
+            continue
+        if start is None:
+            start = ts                   # first failure of a new streak
+        last = ts
+        longest = max(longest, (last - start).total_seconds() / 60.0)
+
+    if longest > window_min:             # strictly MORE than the window
+        return True, (f"user-simulator API failed continuously for {longest:.1f} min "
+                      f"(> {window_min:.1f} min window): switch to BFCL multi-turn")
+    if spent_usd > budget_usd:
+        return True, (f"spend ${spent_usd:.2f} exceeded the budget ${budget_usd:.2f}: switch to BFCL multi-turn "
+                      f"(longest simulator failure streak {longest:.1f} min)")
+    return False, (f"stay on tau2-bench retail: longest simulator failure streak {longest:.1f} min "
+                   f"(<= {window_min:.1f} min window) and spend ${spent_usd:.2f} <= budget ${budget_usd:.2f}")

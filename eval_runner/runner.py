@@ -16,7 +16,7 @@ import yaml
 
 from agent_harness.agent import run_episode
 from agent_harness.profiles import HARNESSES, MODELS, SIMULATORS
-from benchmarks.tau2_bench_lite import RetailEnv, end_state_hash, evaluate
+from benchmarks.tau2_bench_lite import RetailEnv, end_state_hash, evaluate, load_fresh_db
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "config" / "eval_config.yaml"
@@ -109,12 +109,17 @@ def run(benchmark: str, task_ids_file: str | Path, n_trials: int, max_budget_usd
                 task = tasks[task_id]
                 for trial in range(n_trials):
                     for attempt in range(guard["max_retries"] + 1):
-                        # TODO(Pre-flight 1 – budget cap): HARD cap — stop the whole job before an attempt if spent >= max_budget_usd
-                        # OR if spent + max_attempt_usd > max_budget_usd (the next attempt could push spend past the cap).
-                        # Checking only spent >= cap lets the job overshoot by one attempt.
-                        raise NotImplementedError("TODO(Pre-flight 1 – budget cap)")
-                        # TODO(Pre-flight 2 – reset database): every attempt (retries included) starts from a fresh DB with its own clock
-                        raise NotImplementedError("TODO(Pre-flight 2 – reset database)")
+                        # Pre-flight 1 – HARD budget cap, checked BEFORE spending anything on the attempt.
+                        # max_attempt_usd (the most expensive attempt seen so far) estimates the next one, so we
+                        # stop when the next attempt *could* push the spend past the cap, not only after it did.
+                        if spent >= max_budget_usd or spent + max_attempt_usd > max_budget_usd:
+                            raise BudgetExceeded(
+                                f"spent ${spent:.6f} + next-attempt estimate ${max_attempt_usd:.6f} "
+                                f"would exceed the cap ${max_budget_usd:.2f}")
+                        # Pre-flight 2 – every attempt (retries included) gets a brand-new environment: a pristine
+                        # deep copy of the DB and its own clock. Otherwise writes of a failed / rate-limited attempt
+                        # leak into the next one and the end-state hash no longer measures that attempt alone.
+                        env = RetailEnv(db=load_fresh_db(), clock=lambda: "2026-12-03T00:00:00Z")
                         initial_hash = end_state_hash(env.db)
                         seed = f"{cfg['seed']}|{task_id}|{trial}|{attempt}"
                         ep = run_episode(task, env, h, m, s, seed=seed, max_turns=guard["max_turns"])
